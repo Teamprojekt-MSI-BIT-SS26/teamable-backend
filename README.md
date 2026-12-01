@@ -25,6 +25,11 @@ Installation:
    ```bash
    cp sample.env .env
    ```
+   With Docker Compose, also create `db.env` and set a password in it. With `DEBUG` other than `TRUE`,
+   `SECRET_KEY` has to be set in `.env`.
+   ```bash
+   cp sample.db.env db.env
+   ```
 4. (Optional) Create and activate virtual environment.
    ```bash
    python3 -m venv venv

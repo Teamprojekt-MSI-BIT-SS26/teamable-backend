@@ -12,6 +12,7 @@ srv/
 venv/
 logs/
 .env*
+db.env
 .DS_Store
 debug.log
 
