@@ -291,10 +291,10 @@ class TestTeamFormationTestCourse(TestCase):
         self.assertEqual(
             [a.name for a in attributes],
             [
-                "Vorkenntnisse Programmierung",
-                "Zeitfenster",
-                "Geschlecht",
-                "Studiengang",
+                "Programming experience",
+                "Time slot",
+                "Gender",
+                "Study program",
             ],
         )
         for attribute in attributes:
@@ -306,7 +306,7 @@ class TestTeamFormationTestCourse(TestCase):
         # tokenism protection can be fulfilled for each of them
         gender = attributes[2]
         counts = {o.label: o.attribute_responses.count() for o in gender.options.all()}
-        self.assertEqual(counts, {"weiblich": 6, "männlich": 16, "divers": 2})
+        self.assertEqual(counts, {"female": 6, "male": 16, "diverse": 2})
 
     def test_same_data_on_every_run(self):
         first = create_team_formation_test_course()

@@ -4,10 +4,10 @@ criteria for team formation").
 
 The students get attributes that make every criterion of the settings form visible:
 
-- "Vorkenntnisse Programmierung" (Number 1-3)   -> distribute: mix beginners and experts
-- "Zeitfenster" (String, 3 time slots)          -> cluster: same time slot in one team
-- "Geschlecht" (String, small minority groups)  -> tokenism protection, e.g. "weiblich"
-- "Studiengang" (String, MSI/BIT/WIN)            -> second attribute to distribute
+- "Programming experience" (Number 1-3)    -> distribute: mix beginners and experts
+- "Time slot" (String, 3 time slots)        -> cluster: same time slot in one team
+- "Gender" (String, small minority groups)  -> tokenism protection, e.g. "female"
+- "Study program" (String, MSI/BIT/WIN)     -> second attribute to distribute
 
 The values are dealt with a fixed seed, so every run creates the same data.
 
@@ -50,30 +50,30 @@ LAST_NAMES = [
 # (name, value type, options as (label, value), share of the students per option)
 ATTRIBUTES: List[Tuple[str, str, List[Tuple[str, str]], List[float]]] = [
     (
-        "Vorkenntnisse Programmierung",
+        "Programming experience",
         AttributeValueType.NUMBER,
-        [("Anfänger", "1"), ("Fortgeschritten", "2"), ("Experte", "3")],
+        [("Beginner", "1"), ("Intermediate", "2"), ("Expert", "3")],
         [0.375, 0.375, 0.25],
     ),
     (
-        "Zeitfenster",
+        "Time slot",
         AttributeValueType.STRING,
         [
-            ("Montag vormittags", "MO_AM"),
-            ("Mittwoch nachmittags", "MI_PM"),
-            ("Freitag vormittags", "FR_AM"),
+            ("Monday morning", "MO_AM"),
+            ("Wednesday afternoon", "WE_PM"),
+            ("Friday morning", "FR_AM"),
         ],
         [1 / 3, 1 / 3, 1 / 3],
     ),
     (
-        "Geschlecht",
+        "Gender",
         AttributeValueType.STRING,
-        [("weiblich", "w"), ("männlich", "m"), ("divers", "d")],
+        [("female", "f"), ("male", "m"), ("diverse", "d")],
         # minority groups, so tokenism protection makes a difference
         [0.25, 0.667, 0.083],
     ),
     (
-        "Studiengang",
+        "Study program",
         AttributeValueType.STRING,
         [("MSI", "MSI"), ("BIT", "BIT"), ("WIN", "WIN")],
         [0.5, 0.25, 0.25],
