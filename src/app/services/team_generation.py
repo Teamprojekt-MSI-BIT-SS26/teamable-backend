@@ -16,7 +16,12 @@ import requests
 from django.conf import settings
 from django.db import transaction
 
-from app.models.attribute import Attribute, AttributeResponse, AttributeValueType
+from app.models.attribute import (
+    Attribute,
+    AttributeOption,
+    AttributeResponse,
+    AttributeValueType,
+)
 from app.models.course import Course
 from app.models.course_member import CourseMember, UserRole
 from app.models.relationship import Relationship, RelationshipType
@@ -28,6 +33,14 @@ DEFAULT_MIN_TEAM_SIZE = 3
 DEFAULT_MAX_TEAM_SIZE = 5
 # the backend has no project preferences, but the API requires the value
 MAX_PROJECT_PREFERENCES = 0
+
+# kinds of team formation criteria the teacher can choose (see TeamFormationCriterion)
+CRITERION_DISTRIBUTE = "distribute"
+CRITERION_CLUSTER = "cluster"
+CRITERION_TOKENISM = "tokenism"
+CRITERION_TYPES = [CRITERION_DISTRIBUTE, CRITERION_CLUSTER, CRITERION_TOKENISM]
+# tokenism protection: a team has none or at least this many students of the group
+DEFAULT_TOKENISM_MIN_COUNT = 2
 
 RELATIONSHIP_VALUES = {
     RelationshipType.FRIEND: "friend",
@@ -47,6 +60,23 @@ class TeamGenerationError(Exception):
 
 
 @dataclass
+class TeamFormationCriterion:
+    """
+    A criterion the teacher chose in the team formation settings.
+
+    - distribute: mix the values of the attribute across the teams (heterogeneous teams)
+    - cluster: put students with the same value into the same team (homogeneous teams)
+    - tokenism: no student of the group "attribute == option" is alone in a team,
+      a team has none or at least min_count of them
+    """
+
+    type: str
+    attribute: Attribute
+    option: Optional[AttributeOption] = None
+    min_count: int = DEFAULT_TOKENISM_MIN_COUNT
+
+
+@dataclass
 class TeamGenerationParameters:
     algorithm_type: str = DEFAULT_ALGORITHM_TYPE
     min_team_size: int = DEFAULT_MIN_TEAM_SIZE
@@ -57,6 +87,9 @@ class TeamGenerationParameters:
     attributes: Optional[List[Attribute]] = None
     # only for "priority". None: derived from the course data, see build_default_priorities
     priorities: Optional[List[Dict[str, Any]]] = None
+    # criteria of the team formation settings, most important first. If set, the
+    # priorities are built from them (see build_criteria_priorities)
+    criteria: Optional[List[TeamFormationCriterion]] = None
 
 
 def generate_teams(
@@ -121,11 +154,12 @@ def build_payload(
     if not students:
         raise TeamGenerationError("The course has no students.", status_code=400)
 
-    attributes = (
-        parameters.attributes
-        if parameters.attributes is not None
-        else get_default_attributes(course)
-    )
+    if parameters.attributes is not None:
+        attributes = parameters.attributes
+    elif parameters.criteria:
+        attributes = get_criteria_attributes(parameters.criteria)
+    else:
+        attributes = get_default_attributes(course)
     attribute_values = {
         attribute.pk: get_attribute_values(attribute) for attribute in attributes
     }
@@ -180,6 +214,7 @@ def build_payload(
             parameters,
             attribute_ids=list(attribute_values.keys()),
             relationships=dict(student_relationships),
+            attribute_values=attribute_values,
         ),
         "students": students_data,
         "team_generation_options": {
@@ -191,13 +226,27 @@ def build_payload(
     }
 
 
+def get_criteria_attributes(criteria: List[TeamFormationCriterion]) -> List[Attribute]:
+    """
+    The attributes used by the criteria, each once, in the order of the criteria.
+    """
+    attributes: Dict[int, Attribute] = {}
+    for criterion in criteria:
+        attributes.setdefault(criterion.attribute.pk, criterion.attribute)
+    return list(attributes.values())
+
+
 def build_algorithm_options(
     parameters: TeamGenerationParameters,
     attribute_ids: List[int],
     relationships: Dict[int, Dict[str, str]],
+    attribute_values: Optional[Dict[int, Dict[int, int]]] = None,
 ) -> Dict[str, Any]:
     if parameters.algorithm_type == "random":
         return {"algorithm_type": "random"}
+
+    # every student has an entry in relationships, so check for actual relationships
+    has_relationships = any(relationships.values())
 
     # weight, social and priority share these options. The priority algorithm uses them
     # for its starting team set, which it then improves according to its priorities.
@@ -206,15 +255,102 @@ def build_algorithm_options(
         "max_project_preferences": MAX_PROJECT_PREFERENCES,
         "attributes_to_diversify": attribute_ids,
         "diversity_weight": 1 if attribute_ids else 0,
-        "social_weight": 1 if relationships else 0,
+        "social_weight": 1 if has_relationships else 0,
     }
-    if parameters.algorithm_type == "priority":
-        options["priorities"] = (
-            parameters.priorities
-            if parameters.priorities is not None
-            else build_default_priorities(attribute_ids, relationships)
+    if parameters.criteria:
+        # only the attributes the teacher wants distributed are diversified,
+        # clustered attributes are concentrated
+        to_diversify = _criteria_attribute_ids(
+            parameters.criteria, CRITERION_DISTRIBUTE
         )
+        to_concentrate = _criteria_attribute_ids(parameters.criteria, CRITERION_CLUSTER)
+        options["attributes_to_diversify"] = to_diversify
+        options["attributes_to_concentrate"] = to_concentrate
+        options["diversity_weight"] = 1 if to_diversify or to_concentrate else 0
+
+    if parameters.algorithm_type == "priority":
+        if parameters.priorities is not None:
+            options["priorities"] = parameters.priorities
+        elif parameters.criteria:
+            options["priorities"] = build_criteria_priorities(
+                parameters.criteria, attribute_values or {}
+            )
+        else:
+            options["priorities"] = build_default_priorities(
+                attribute_ids, relationships
+            )
     return options
+
+
+def _criteria_attribute_ids(
+    criteria: List[TeamFormationCriterion], criterion_type: str
+) -> List[int]:
+    ids: List[int] = []
+    for criterion in criteria:
+        if criterion.type == criterion_type and criterion.attribute.pk not in ids:
+            ids.append(criterion.attribute.pk)
+    return ids
+
+
+def build_criteria_priorities(
+    criteria: List[TeamFormationCriterion],
+    attribute_values: Dict[int, Dict[int, int]],
+) -> List[Dict[str, Any]]:
+    """
+    Translates the criteria of the team formation settings into priorities of the
+    priority algorithm. The order is kept: the first criterion is the most important.
+
+    - distribute -> diversity priority with strategy "diversify"
+    - cluster    -> diversity priority with strategy "concentrate"; max_num_choices is
+                    the number of values a student can select for the attribute
+    - tokenism   -> tokenization priority "min_of": a team has none or at least
+                    min_count students with the value; the option is translated into
+                    the integer value the algorithms get for it (see get_attribute_values)
+    """
+    priorities: List[Dict[str, Any]] = []
+    for criterion in criteria:
+        attribute_id = criterion.attribute.pk
+        if criterion.type == CRITERION_DISTRIBUTE:
+            priorities.append(
+                {
+                    "priority_type": "diversity",
+                    "attribute_id": attribute_id,
+                    "strategy": "diversify",
+                }
+            )
+        elif criterion.type == CRITERION_CLUSTER:
+            priorities.append(
+                {
+                    "priority_type": "diversity",
+                    "attribute_id": attribute_id,
+                    "strategy": "concentrate",
+                    "max_num_choices": max(criterion.attribute.max_selections, 1),
+                }
+            )
+        elif criterion.type == CRITERION_TOKENISM:
+            if criterion.option is None:
+                raise TeamGenerationError(
+                    "Tokenism protection needs the group (attribute value) to protect.",
+                    400,
+                )
+            values = attribute_values.get(attribute_id) or get_attribute_values(
+                criterion.attribute
+            )
+            priorities.append(
+                {
+                    "priority_type": "tokenization",
+                    "attribute_id": attribute_id,
+                    "strategy": "diversify",
+                    "direction": "min_of",
+                    "threshold": criterion.min_count,
+                    "value": values[criterion.option.pk],
+                }
+            )
+        else:
+            raise TeamGenerationError(
+                f"Unknown team formation criterion: {criterion.type}", 400
+            )
+    return priorities
 
 
 def build_default_priorities(
@@ -226,7 +362,7 @@ def build_default_priorities(
     2. diverse teams, one priority per attribute
     """
     priorities: List[Dict[str, Any]] = []
-    if relationships:
+    if any(relationships.values()):
         max_num_friends = max(
             list(relations.values()).count("friend")
             for relations in relationships.values()

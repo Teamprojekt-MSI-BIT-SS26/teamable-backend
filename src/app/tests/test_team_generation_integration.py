@@ -115,6 +115,7 @@ class TestGenerateTeamsWithAlgorithmsApi(TestCase):
 
     def test_team_sizes_that_do_not_fit_are_rejected(self):
         # 15 students do not fit into 2 teams of at most 5 students
+        # the serializer rejects this before the algorithms API is called
         response = self.generate({"total_teams": 2, "max_team_size": 5})
         self.assertEqual(response.status_code, 400)
-        self.assertIn("do not fit", response.json()["error"])
+        self.assertIn("cannot be split", str(response.json()["max_team_size"]))

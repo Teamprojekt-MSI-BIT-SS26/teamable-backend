@@ -23,7 +23,10 @@ from app.serializers.teams import (
     DisplayManyTeamSetSerializer,
     DisplaySingleTeamSetSerializer,
 )
-from app.serializers.team_generation import GenerateTeamsSerializer
+from app.serializers.team_generation import (
+    GenerateTeamsSerializer,
+    get_team_generation_options,
+)
 from app.services.team_generation import TeamGenerationError, generate_teams
 
 
@@ -169,6 +172,22 @@ class CourseViewSet(
         except TeamGenerationError as e:
             return Response({"error": str(e)}, status=e.status_code)
         return Response({"team_set_id": team_set.pk}, status=status.HTTP_200_OK)
+
+    @action(
+        detail=True,
+        methods=["get"],
+        serializer_class=serializers.Serializer,
+        permission_classes=[IsCourseInstructor],
+        url_path="team-generation-options",
+    )
+    def get_team_generation_options(self, request, pk=None):
+        """
+        Data for the team formation settings form: number of students and the
+        attributes with their values (and how many students chose each value).
+        """
+        return Response(
+            get_team_generation_options(self.get_object()), status=status.HTTP_200_OK
+        )
 
     @action(
         detail=True,
