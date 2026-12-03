@@ -6,11 +6,12 @@ relationships, sends them to POST /api/generate/teams/ of the algorithms API and
 the returned teams as a TeamSet. The interface is documented in docs/team_generation.md.
 """
 
+import logging
 import math
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TypeGuard
 
 import requests
 from django.conf import settings
@@ -22,12 +23,16 @@ from app.models.course_member import CourseMember, UserRole
 from app.models.relationship import Relationship, RelationshipType
 from app.models.team import Team, TeamSet
 
+logger = logging.getLogger(__name__)
+
 ALGORITHM_TYPES = ["priority", "weight", "social", "random"]
 DEFAULT_ALGORITHM_TYPE = "priority"
 DEFAULT_MIN_TEAM_SIZE = 3
 DEFAULT_MAX_TEAM_SIZE = 5
 # the backend has no project preferences, but the API requires the value
 MAX_PROJECT_PREFERENCES = 0
+# max_length of Team.name
+MAX_TEAM_NAME_LENGTH = 250
 
 RELATIONSHIP_VALUES = {
     RelationshipType.FRIEND: "friend",
@@ -38,11 +43,12 @@ RELATIONSHIP_VALUES = {
 class TeamGenerationError(Exception):
     """
     Team generation failed. The message can be shown to the user, status_code is the
-    HTTP status the backend answers with.
+    HTTP status the backend answers with and code tells clients the reason.
     """
 
-    def __init__(self, message: str, status_code: int = 502):
+    def __init__(self, message: str, code: str, status_code: int = 502):
         super().__init__(message)
+        self.code = code
         self.status_code = status_code
 
 
@@ -71,13 +77,17 @@ def generate_teams(
     students = get_students(course)
     payload = build_payload(course, students, parameters)
     teams = request_teams(payload)
-    validate_teams(
-        teams,
-        students,
-        total_teams=payload["team_generation_options"]["total_teams"],
-        min_team_size=parameters.min_team_size,
-        max_team_size=parameters.max_team_size,
-    )
+    try:
+        validate_teams(
+            teams,
+            students,
+            total_teams=payload["team_generation_options"]["total_teams"],
+            min_team_size=parameters.min_team_size,
+            max_team_size=parameters.max_team_size,
+        )
+    except TeamGenerationError as e:
+        logger.error("Invalid result: %s", e)
+        raise
     return save_team_set(course, teams, students, parameters)
 
 
@@ -119,7 +129,9 @@ def build_payload(
     Builds the request body for POST /api/generate/teams/ of the algorithms API.
     """
     if not students:
-        raise TeamGenerationError("The course has no students.", status_code=400)
+        raise TeamGenerationError(
+            "The course has no students.", code="no_students", status_code=400
+        )
 
     attributes = (
         parameters.attributes
@@ -174,6 +186,17 @@ def build_payload(
     total_teams = parameters.total_teams or math.ceil(
         len(students) / parameters.max_team_size
     )
+    if (
+        not total_teams * parameters.min_team_size
+        <= len(students)
+        <= total_teams * parameters.max_team_size
+    ):
+        raise TeamGenerationError(
+            f"{len(students)} students do not fit into {total_teams} teams of "
+            f"{parameters.min_team_size} to {parameters.max_team_size} students.",
+            code="team_size_mismatch",
+            status_code=400,
+        )
 
     return {
         "algorithm_options": build_algorithm_options(
@@ -261,8 +284,12 @@ def request_teams(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     url = settings.TEAM_GENERATION_API_URL
     api_key = settings.TEAM_GENERATION_API_KEY
     if not url or not api_key:
+        logger.error(
+            "Set TEAM_GENERATION_API_URL and TEAM_GENERATION_API_KEY to generate teams."
+        )
         raise TeamGenerationError(
-            "Team generation is not configured. Set TEAM_GENERATION_API_URL and TEAM_GENERATION_API_KEY.",
+            "Team generation is not configured.",
+            code="not_configured",
             status_code=503,
         )
 
@@ -272,42 +299,64 @@ def request_teams(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             url, json=payload, headers={"X-Api-Key": api_key}, timeout=timeout
         )
     except requests.Timeout:
+        logger.error("%s did not answer within %s seconds.", url, timeout)
         raise TeamGenerationError(
-            f"The team generation API did not answer within {timeout} seconds.",
-            status_code=504,
+            "Team generation took too long.", code="timeout", status_code=504
         )
     except requests.RequestException as e:
+        logger.error("%s could not be reached: %s", url, e)
         raise TeamGenerationError(
-            f"The team generation API at {url} could not be reached: {e}",
-            status_code=502,
+            "Team generation is currently unavailable.", code="unavailable"
         )
 
     try:
         body = response.json()
     except ValueError:
         body = None
-    error = body.get("error") if isinstance(body, dict) else response.text
 
     if response.status_code == 400 and isinstance(body, dict):
-        # the algorithms API rejected the students or options, e.g. team sizes that do not fit
-        raise TeamGenerationError(f"Invalid team generation input: {error}", 400)
-    if response.status_code in (400, 401):
-        # the authentication of the algorithms API answers with plain text
+        # the algorithms API rejected the students or options
+        logger.warning("%s rejected the input.", url)
         raise TeamGenerationError(
-            f"The team generation API rejected the API key: {error}", 502
+            "Teams cannot be generated with these settings.",
+            code="invalid_input",
+            status_code=400,
         )
-    if response.status_code != 200 or not isinstance(body, dict) or error:
+    if response.status_code != 200 or not isinstance(body, dict) or body.get("error"):
+        # the body is not logged, it can contain student data
+        if response.status_code in (400, 401):
+            # the authentication of the algorithms API answers with plain text
+            logger.error("%s rejected the TEAM_GENERATION_API_KEY.", url)
+        else:
+            logger.error("%s failed with status %s.", url, response.status_code)
         raise TeamGenerationError(
-            f"The team generation API failed with status {response.status_code}: {error}",
-            502,
+            "Team generation is currently unavailable.", code="unavailable"
         )
 
     try:
-        return body["teams"]["teams"]
+        teams = body["teams"]["teams"]
     except (KeyError, TypeError):
+        teams = None
+    if not is_list_of_teams(teams):
+        logger.error("%s returned an unexpected response.", url)
         raise TeamGenerationError(
-            "The team generation API returned an unexpected response.", 502
+            "The generated teams are invalid.", code="invalid_result"
         )
+    return teams
+
+
+def is_list_of_teams(teams: Any) -> TypeGuard[List[Dict[str, Any]]]:
+    return isinstance(teams, list) and all(
+        isinstance(team, dict)
+        and isinstance(team.get("name") or "", str)
+        and len(team.get("name") or "") <= MAX_TEAM_NAME_LENGTH
+        and isinstance(team.get("students"), list)
+        and all(
+            isinstance(student, dict) and isinstance(student.get("id"), int)
+            for student in team["students"]
+        )
+        for team in teams
+    )
 
 
 def validate_teams(
@@ -323,7 +372,8 @@ def validate_teams(
     """
     if len(teams) != total_teams:
         raise TeamGenerationError(
-            f"Expected {total_teams} teams, but the API returned {len(teams)}."
+            f"Expected {total_teams} teams, but the API returned {len(teams)}.",
+            code="invalid_result",
         )
 
     assigned_ids = [student["id"] for team in teams for student in team["students"]]
@@ -334,7 +384,8 @@ def validate_teams(
     if duplicates or unknown or missing:
         raise TeamGenerationError(
             "The API returned an invalid team set "
-            f"(duplicate: {sorted(duplicates)}, unknown: {sorted(unknown)}, unassigned: {sorted(missing)})."
+            f"(duplicate: {sorted(duplicates)}, unknown: {sorted(unknown)}, unassigned: {sorted(missing)}).",
+            code="invalid_result",
         )
 
     for team in teams:
@@ -342,7 +393,8 @@ def validate_teams(
         if not min_team_size <= size <= max_team_size:
             raise TeamGenerationError(
                 f"Team {team.get('name') or team.get('id')} has {size} students, "
-                f"expected {min_team_size} to {max_team_size}."
+                f"expected {min_team_size} to {max_team_size}.",
+                code="invalid_result",
             )
 
 

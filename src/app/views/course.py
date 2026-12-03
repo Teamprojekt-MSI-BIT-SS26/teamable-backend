@@ -102,13 +102,23 @@ class CourseViewSet(
         permission_classes=[IsCourseInstructor],
     )
     def export_team_to_lms(self, request, pk=None):
-        serializer = ExportTeamSerializer(instance=self.get_object(), data=request.data)
+        course = self.get_object()
+        serializer = ExportTeamSerializer(instance=course, data=request.data)
 
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         # Pylance doesn't know that validated_data is valid after is_valid() check
         team_set = serializer.validated_data["team_set"]  # type: ignore
+
+        if course.organization.lms_type != LMSTypeOptions.CANVAS:
+            return Response(
+                {
+                    "error": "Exporting teams is not supported for this LMS.",
+                    "code": "export_not_supported",
+                },
+                status=status.HTTP_501_NOT_IMPLEMENTED,
+            )
 
         export_team_to_canvas(request, team_set=team_set)
         return Response(status=status.HTTP_200_OK)
@@ -167,8 +177,11 @@ class CourseViewSet(
         try:
             team_set = generate_teams(course, serializer.to_parameters())
         except TeamGenerationError as e:
-            return Response({"error": str(e)}, status=e.status_code)
-        return Response({"team_set_id": team_set.pk}, status=status.HTTP_200_OK)
+            return Response({"error": str(e), "code": e.code}, status=e.status_code)
+        return Response(
+            {"team_set_id": team_set.pk, "num_teams": team_set.teams.count()},
+            status=status.HTTP_200_OK,
+        )
 
     @action(
         detail=True,

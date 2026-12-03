@@ -10,12 +10,14 @@ from typing import Any, Dict
 from unittest.mock import MagicMock, patch
 
 import requests
+from django.db import DatabaseError
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from app.models.attribute import Attribute, AttributeManageType, AttributeValueType
 from app.models.course import Course
-from app.models.team import TeamSet
+from app.models.course_member import UserRole
+from app.models.team import Team, TeamSet
 from app.services.team_generation import (
     TeamGenerationParameters,
     build_payload,
@@ -299,3 +301,186 @@ class TestGenerateTeamsEndpoint(TestCase):
             response = self.post()
         self.assertEqual(response.status_code, 503)
         post.assert_not_called()
+
+    def generate_with(self, api_answer):
+        with patch(POST_PATH, side_effect=[api_answer]):
+            return self.post()
+
+    def test_returns_the_number_of_generated_teams(self):
+        with patch(
+            POST_PATH, side_effect=lambda *a, **kw: fake_api_response(kw["json"])
+        ):
+            response = self.post({"max_team_size": 4, "total_teams": 4})
+
+        self.assertEqual(response.json()["num_teams"], 4)
+
+    def test_every_error_has_a_code(self):
+        cases = [
+            (mock_response(400, {"error": "does not fit"}), "invalid_input"),
+            (mock_response(400, text="No API key provided"), "unavailable"),
+            (mock_response(401, text="Invalid API key provided"), "unavailable"),
+            (mock_response(500, {"error": "boom"}), "unavailable"),
+            (mock_response(200, {"teams": None, "error": "boom"}), "unavailable"),
+            (mock_response(502, text="<html>Bad Gateway</html>"), "unavailable"),
+            (requests.ConnectionError("refused"), "unavailable"),
+            (requests.Timeout("too slow"), "timeout"),
+        ]
+        for api_answer, expected_code in cases:
+            with self.subTest(api_answer=api_answer, expected_code=expected_code):
+                response = self.generate_with(api_answer)
+                self.assertEqual(response.json().get("code"), expected_code)
+
+    def test_invalid_result_has_a_code(self):
+        response = self.generate_with(
+            mock_response(200, {"teams": {"teams": []}, "error": None})
+        )
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json().get("code"), "invalid_result")
+
+    @override_settings(TEAM_GENERATION_API_KEY=None)
+    def test_missing_configuration_has_a_code_and_names_no_settings(self):
+        response = self.post()
+        self.assertEqual(response.json().get("code"), "not_configured")
+        self.assertNotIn("TEAM_GENERATION", response.json()["error"])
+
+    def test_course_without_students_has_a_code(self):
+        self.data.course.course_members.filter(role=UserRole.STUDENT).delete()
+        with patch(POST_PATH) as post:
+            response = self.post()
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json().get("code"), "no_students")
+        post.assert_not_called()
+
+    def test_students_that_do_not_fit_are_rejected_without_calling_the_api(self):
+        cases = [
+            # 15 students: 4 teams of at least 4 need 16, 2 teams of at most 5 hold 10
+            {"min_team_size": 4, "max_team_size": 5, "total_teams": 4},
+            {"min_team_size": 3, "max_team_size": 5, "total_teams": 2},
+            # total_teams is derived: ceil(15 / 8) = 2 teams of at least 8 need 16
+            {"min_team_size": 8, "max_team_size": 8},
+            {"total_teams": 10**30},
+        ]
+        for data in cases:
+            with self.subTest(data=data):
+                with patch(POST_PATH) as post:
+                    response = self.post(data)
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(response.json().get("code"), "team_size_mismatch")
+                post.assert_not_called()
+
+    def test_students_that_just_fit_are_accepted(self):
+        cases = [
+            {"min_team_size": 5, "max_team_size": 5},
+            {"min_team_size": 3, "max_team_size": 3, "total_teams": 5},
+        ]
+        for data in cases:
+            with self.subTest(data=data):
+                with patch(
+                    POST_PATH,
+                    side_effect=lambda *a, **kw: fake_api_response(kw["json"]),
+                ):
+                    response = self.post(data)
+                self.assertEqual(response.status_code, 200, response.content)
+
+    def test_malformed_results_are_rejected_and_nothing_is_saved(self):
+        malformed_teams = [
+            5,
+            {"id": 1},
+            ["team", "team", "team"],
+            [{"id": 1}] * 3,
+            [{"students": None}] * 3,
+            [{"students": [{}]}] * 3,
+            [{"students": [7]}] * 3,
+            [{"students": [{"id": []}]}] * 3,
+        ]
+        self.client.raise_request_exception = False
+        for teams in malformed_teams:
+            with self.subTest(teams=teams):
+                response = self.generate_with(
+                    mock_response(200, {"teams": {"teams": teams}, "error": None})
+                )
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json().get("code"), "invalid_result")
+        self.assertFalse(TeamSet.objects.exists())
+
+    def test_invalid_team_names_are_rejected(self):
+        for name in ({"de": "Team"}, 7, "x" * 251):
+            with self.subTest(name=name):
+
+                def rename_first_team(*args, **kwargs):
+                    response = fake_api_response(kwargs["json"])
+                    response.json.return_value["teams"]["teams"][0]["name"] = name
+                    return response
+
+                with patch(POST_PATH, side_effect=rename_first_team):
+                    response = self.post()
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json().get("code"), "invalid_result")
+        self.assertFalse(TeamSet.objects.exists())
+
+    def test_errors_do_not_expose_internals(self):
+        secret_text = "internal-host:8001 Traceback"
+        api_answers = [
+            mock_response(400, {"error": secret_text}),
+            mock_response(401, text=secret_text),
+            mock_response(500, {"error": secret_text}),
+            mock_response(502, text=secret_text),
+            requests.ConnectionError(secret_text),
+            requests.Timeout(secret_text),
+        ]
+        for api_answer in api_answers:
+            with self.subTest(api_answer=api_answer):
+                content = self.generate_with(api_answer).content.decode()
+                for internal in (secret_text, API_URL, "algorithms.test", API_KEY):
+                    self.assertNotIn(internal, content)
+
+    def test_api_failures_are_logged_without_key_and_student_names(self):
+        api_answers = [
+            mock_response(400, {"error": "Anna Test is invalid"}),
+            mock_response(401, text=f"{API_KEY} rejected"),
+            mock_response(500, {"error": "Anna Test broke it"}),
+            requests.ConnectionError("refused"),
+            requests.Timeout("too slow"),
+        ]
+        for api_answer in api_answers:
+            with self.subTest(api_answer=api_answer):
+                with self.assertLogs("app.services.team_generation") as logs:
+                    self.generate_with(api_answer)
+                output = "\n".join(logs.output)
+                self.assertNotIn(API_KEY, output)
+                self.assertNotIn("Anna", output)
+
+    def test_rejected_api_key_is_named_in_the_log(self):
+        for status_code in (400, 401):
+            with self.subTest(status_code=status_code):
+                with self.assertLogs("app.services.team_generation") as logs:
+                    self.generate_with(mock_response(status_code, text="Invalid key"))
+                self.assertIn("TEAM_GENERATION_API_KEY", "\n".join(logs.output))
+
+    def test_invalid_result_is_logged_with_the_reason(self):
+        with self.assertLogs("app.services.team_generation") as logs:
+            self.generate_with(
+                mock_response(200, {"teams": {"teams": []}, "error": None})
+            )
+        self.assertIn("Expected 3 teams", "\n".join(logs.output))
+
+    def test_failure_while_saving_leaves_no_partial_team_set(self):
+        self.client.raise_request_exception = False
+        create_team = Team.objects.create
+        calls = []
+
+        def fail_on_second_team(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 2:
+                raise DatabaseError("disk full")
+            return create_team(**kwargs)
+
+        with patch(
+            POST_PATH, side_effect=lambda *a, **kw: fake_api_response(kw["json"])
+        ), patch.object(Team.objects, "create", side_effect=fail_on_second_team):
+            response = self.post()
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(TeamSet.objects.exists())
+        self.assertFalse(Team.objects.exists())
