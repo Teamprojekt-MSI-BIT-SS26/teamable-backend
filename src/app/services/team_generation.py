@@ -10,7 +10,7 @@ import math
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from django.conf import settings
@@ -26,19 +26,35 @@ from app.models.course import Course
 from app.models.course_member import CourseMember, UserRole
 from app.models.relationship import Relationship, RelationshipType
 from app.models.team import Team, TeamSet
+from app.services.project_preferences import (
+    ProjectPreferences,
+    get_project_preferences,
+    select_project_teams,
+)
 
 ALGORITHM_TYPES = ["priority", "weight", "social", "random"]
 DEFAULT_ALGORITHM_TYPE = "priority"
 DEFAULT_MIN_TEAM_SIZE = 3
 DEFAULT_MAX_TEAM_SIZE = 5
-# the backend has no project preferences, but the API requires the value
+# without the criterion "project_preferences" no project preferences are sent,
+# but the API requires the value
 MAX_PROJECT_PREFERENCES = 0
 
 # kinds of team formation criteria the teacher can choose (see TeamFormationCriterion)
 CRITERION_DISTRIBUTE = "distribute"
 CRITERION_CLUSTER = "cluster"
 CRITERION_TOKENISM = "tokenism"
-CRITERION_TYPES = [CRITERION_DISTRIBUTE, CRITERION_CLUSTER, CRITERION_TOKENISM]
+CRITERION_PROJECT_PREFERENCES = "project_preferences"
+CRITERION_SOCIAL = "social"
+# these criteria refer to an attribute of the course
+ATTRIBUTE_CRITERION_TYPES = [
+    CRITERION_DISTRIBUTE,
+    CRITERION_CLUSTER,
+    CRITERION_TOKENISM,
+]
+# these criteria can be in the list only once
+SINGLE_CRITERION_TYPES = [CRITERION_PROJECT_PREFERENCES, CRITERION_SOCIAL]
+CRITERION_TYPES = ATTRIBUTE_CRITERION_TYPES + SINGLE_CRITERION_TYPES
 # tokenism protection: a team has none or at least this many students of the group
 DEFAULT_TOKENISM_MIN_COUNT = 2
 
@@ -46,6 +62,13 @@ RELATIONSHIP_VALUES = {
     RelationshipType.FRIEND: "friend",
     RelationshipType.ENEMY: "enemy",
 }
+
+# how the algorithm treats friends and conflicts (enemies), see Paper 1:
+# enforce = as named, invert = the opposite, ignore = not at all
+BEHAVIOUR_ENFORCE = "enforce"
+BEHAVIOUR_INVERT = "invert"
+BEHAVIOUR_IGNORE = "ignore"
+RELATIONSHIP_BEHAVIOURS = [BEHAVIOUR_ENFORCE, BEHAVIOUR_INVERT, BEHAVIOUR_IGNORE]
 
 
 class TeamGenerationError(Exception):
@@ -68,12 +91,17 @@ class TeamFormationCriterion:
     - cluster: put students with the same value into the same team (homogeneous teams)
     - tokenism: no student of the group "attribute == option" is alone in a team,
       a team has none or at least min_count of them
+    - project_preferences: students get a project they chose (no attribute)
+    - social: friends and conflicts the students named are taken into account as set
+      in friend_behaviour and enemy_behaviour (no attribute)
     """
 
     type: str
-    attribute: Attribute
+    attribute: Optional[Attribute] = None
     option: Optional[AttributeOption] = None
     min_count: int = DEFAULT_TOKENISM_MIN_COUNT
+    friend_behaviour: str = BEHAVIOUR_ENFORCE
+    enemy_behaviour: str = BEHAVIOUR_ENFORCE
 
 
 @dataclass
@@ -190,6 +218,18 @@ def build_payload(
                 RelationshipType(relationship.type)
             ]
 
+    total_teams = parameters.total_teams or math.ceil(
+        len(students) / parameters.max_team_size
+    )
+
+    project_preferences = None
+    initial_teams: List[Dict[str, Any]] = []
+    if _has_criterion(parameters, CRITERION_PROJECT_PREFERENCES):
+        project_preferences = get_project_preferences(course, students)
+        check_project_preferences(project_preferences, total_teams)
+        initial_teams = build_project_teams(project_preferences, total_teams)  # type: ignore
+    project_ids = {team["project_id"] for team in initial_teams}
+
     students_data = []
     for student in students:
         student_data: Dict[str, Any] = {
@@ -200,14 +240,17 @@ def build_payload(
             },
             "relationships": student_relationships[student.pk],
         }
+        if project_preferences is not None:
+            # projects without a team are left out, the algorithms only know the teams' projects
+            student_data["project_preferences"] = [
+                project_id
+                for project_id in project_preferences.preferences.get(student.pk, [])
+                if project_id in project_ids
+            ]
         name = " ".join(filter(None, [student.first_name, student.last_name]))
         if name:
             student_data["name"] = name
         students_data.append(student_data)
-
-    total_teams = parameters.total_teams or math.ceil(
-        len(students) / parameters.max_team_size
-    )
 
     return {
         "algorithm_options": build_algorithm_options(
@@ -215,10 +258,11 @@ def build_payload(
             attribute_ids=list(attribute_values.keys()),
             relationships=dict(student_relationships),
             attribute_values=attribute_values,
+            project_preferences=project_preferences,
         ),
         "students": students_data,
         "team_generation_options": {
-            "initial_teams": [],
+            "initial_teams": initial_teams,
             "max_team_size": parameters.max_team_size,
             "min_team_size": parameters.min_team_size,
             "total_teams": total_teams,
@@ -232,8 +276,101 @@ def get_criteria_attributes(criteria: List[TeamFormationCriterion]) -> List[Attr
     """
     attributes: Dict[int, Attribute] = {}
     for criterion in criteria:
-        attributes.setdefault(criterion.attribute.pk, criterion.attribute)
+        if criterion.attribute is not None:
+            attributes.setdefault(criterion.attribute.pk, criterion.attribute)
     return list(attributes.values())
+
+
+def _has_criterion(parameters: TeamGenerationParameters, criterion_type: str) -> bool:
+    return any(c.type == criterion_type for c in parameters.criteria or [])
+
+
+def _get_criterion(
+    criteria: List[TeamFormationCriterion], criterion_type: str
+) -> Optional[TeamFormationCriterion]:
+    return next((c for c in criteria if c.type == criterion_type), None)
+
+
+def check_project_preferences(
+    project_preferences: Optional[ProjectPreferences], total_teams: int
+):
+    """
+    Raises TeamGenerationError (400) if the criterion "project_preferences" cannot be used:
+    the course has no projects, no student chose a project, or there are fewer project
+    slots than teams.
+    """
+    if project_preferences is None:
+        raise TeamGenerationError("This course has no projects.", 400)
+    if not any(project_preferences.preferences.values()):
+        raise TeamGenerationError(
+            "No student of this course has chosen a project yet.", 400
+        )
+    if total_teams > project_preferences.num_team_slots:
+        raise TeamGenerationError(
+            f"The projects offer only {project_preferences.num_team_slots} team places, "
+            f"but {total_teams} teams are formed. Choose a larger team size.",
+            400,
+        )
+
+
+def build_project_teams(
+    project_preferences: ProjectPreferences, total_teams: int
+) -> List[Dict[str, Any]]:
+    """
+    The teams sent as initial_teams: each team works on a project. A project with
+    several teams gets numbered team names ("Web app 1", "Web app 2").
+    """
+    projects = select_project_teams(project_preferences, total_teams)
+    teams_per_project = {p.id: projects.count(p) for p in projects}
+    numbers: Dict[int, int] = defaultdict(int)
+    teams = []
+    for index, project in enumerate(projects, start=1):
+        numbers[project.id] += 1
+        name = project.name
+        if teams_per_project[project.id] > 1:
+            name = f"{project.name} {numbers[project.id]}"
+        teams.append(
+            {"id": index, "name": name, "project_id": project.id, "requirements": []}
+        )
+    return teams
+
+
+def count_relationships(relationships: Dict[int, Dict[str, str]]) -> Tuple[int, int]:
+    """The highest number of friends and of enemies a single student named."""
+    if not relationships:
+        return 0, 0
+    max_friends = max(
+        list(relations.values()).count("friend") for relations in relationships.values()
+    )
+    max_enemies = max(
+        list(relations.values()).count("enemy") for relations in relationships.values()
+    )
+    return max_friends, max_enemies
+
+
+def count_effective_relationships(
+    relationships: Dict[int, Dict[str, str]],
+    friend_behaviour: str,
+    enemy_behaviour: str,
+) -> Tuple[int, int]:
+    """
+    Like count_relationships, but as the algorithm sees the relationships after applying
+    the switches: with "invert", friends count as enemies and enemies as friends; with
+    "ignore", they do not count.
+    """
+    max_friends = max_enemies = 0
+    for relations in relationships.values():
+        values = list(relations.values())
+        friends, enemies = values.count("friend"), values.count("enemy")
+        effective_friends = (
+            friends if friend_behaviour == BEHAVIOUR_ENFORCE else 0
+        ) + (enemies if enemy_behaviour == BEHAVIOUR_INVERT else 0)
+        effective_enemies = (enemies if enemy_behaviour == BEHAVIOUR_ENFORCE else 0) + (
+            friends if friend_behaviour == BEHAVIOUR_INVERT else 0
+        )
+        max_friends = max(max_friends, effective_friends)
+        max_enemies = max(max_enemies, effective_enemies)
+    return max_friends, max_enemies
 
 
 def build_algorithm_options(
@@ -241,6 +378,7 @@ def build_algorithm_options(
     attribute_ids: List[int],
     relationships: Dict[int, Dict[str, str]],
     attribute_values: Optional[Dict[int, Dict[int, int]]] = None,
+    project_preferences: Optional[ProjectPreferences] = None,
 ) -> Dict[str, Any]:
     if parameters.algorithm_type == "random":
         return {"algorithm_type": "random"}
@@ -268,12 +406,26 @@ def build_algorithm_options(
         options["attributes_to_concentrate"] = to_concentrate
         options["diversity_weight"] = 1 if to_diversify or to_concentrate else 0
 
+        social = _get_criterion(parameters.criteria, CRITERION_SOCIAL)
+        if social is not None:
+            # the algorithms apply the switches to the relationships of all students,
+            # so they also hold for the starting team set (social_weight)
+            options["friend_behaviour"] = social.friend_behaviour
+            options["enemy_behaviour"] = social.enemy_behaviour
+
+        if project_preferences is not None:
+            options["max_project_preferences"] = project_preferences.max_choices
+            options["preference_weight"] = 1
+
     if parameters.algorithm_type == "priority":
         if parameters.priorities is not None:
             options["priorities"] = parameters.priorities
         elif parameters.criteria:
             options["priorities"] = build_criteria_priorities(
-                parameters.criteria, attribute_values or {}
+                parameters.criteria,
+                attribute_values or {},
+                relationships=relationships,
+                project_preferences=project_preferences,
             )
         else:
             options["priorities"] = build_default_priorities(
@@ -287,7 +439,11 @@ def _criteria_attribute_ids(
 ) -> List[int]:
     ids: List[int] = []
     for criterion in criteria:
-        if criterion.type == criterion_type and criterion.attribute.pk not in ids:
+        if (
+            criterion.type == criterion_type
+            and criterion.attribute is not None
+            and criterion.attribute.pk not in ids
+        ):
             ids.append(criterion.attribute.pk)
     return ids
 
@@ -295,6 +451,8 @@ def _criteria_attribute_ids(
 def build_criteria_priorities(
     criteria: List[TeamFormationCriterion],
     attribute_values: Dict[int, Dict[int, int]],
+    relationships: Optional[Dict[int, Dict[str, str]]] = None,
+    project_preferences: Optional[ProjectPreferences] = None,
 ) -> List[Dict[str, Any]]:
     """
     Translates the criteria of the team formation settings into priorities of the
@@ -306,9 +464,55 @@ def build_criteria_priorities(
     - tokenism   -> tokenization priority "min_of": a team has none or at least
                     min_count students with the value; the option is translated into
                     the integer value the algorithms get for it (see get_attribute_values)
+    - project_preferences -> project preference priority "include": students get a
+                    project that is high on their list
+    - social     -> social preference priority: friends together, enemies apart, as the
+                    algorithm sees them after applying friend_behaviour/enemy_behaviour.
+                    If both are "ignore", there is nothing to optimise and no priority
+                    is added.
     """
     priorities: List[Dict[str, Any]] = []
     for criterion in criteria:
+        if criterion.type == CRITERION_PROJECT_PREFERENCES:
+            if project_preferences is None:
+                raise TeamGenerationError("This course has no projects.", 400)
+            priorities.append(
+                {
+                    "priority_type": "project_preference",
+                    "direction": "include",
+                    "max_project_preferences": project_preferences.max_choices,
+                }
+            )
+            continue
+        if criterion.type == CRITERION_SOCIAL:
+            if not any((relationships or {}).values()):
+                raise TeamGenerationError(
+                    "No student of this course has named friends or conflicts.", 400
+                )
+            if (
+                criterion.friend_behaviour == BEHAVIOUR_IGNORE
+                and criterion.enemy_behaviour == BEHAVIOUR_IGNORE
+            ):
+                continue
+            max_num_friends, max_num_enemies = count_effective_relationships(
+                relationships or {},
+                criterion.friend_behaviour,
+                criterion.enemy_behaviour,
+            )
+            priorities.append(
+                {
+                    "priority_type": "social_preference",
+                    # at least 1, the satisfaction is normalized by these values
+                    "max_num_friends": max(max_num_friends, 1),
+                    "max_num_enemies": max(max_num_enemies, 1),
+                }
+            )
+            continue
+
+        if criterion.attribute is None:
+            raise TeamGenerationError(
+                f'The criterion "{criterion.type}" needs an attribute.', 400
+            )
         attribute_id = criterion.attribute.pk
         if criterion.type == CRITERION_DISTRIBUTE:
             priorities.append(
@@ -363,14 +567,7 @@ def build_default_priorities(
     """
     priorities: List[Dict[str, Any]] = []
     if any(relationships.values()):
-        max_num_friends = max(
-            list(relations.values()).count("friend")
-            for relations in relationships.values()
-        )
-        max_num_enemies = max(
-            list(relations.values()).count("enemy")
-            for relations in relationships.values()
-        )
+        max_num_friends, max_num_enemies = count_relationships(relationships)
         priorities.append(
             {
                 "priority_type": "social_preference",

@@ -51,7 +51,34 @@ The backend translates the criteria in this order into priorities of the priorit
 `tokenism` → tokenization/min_of. `GET /api/v1/courses/{id}/team-generation-options/` returns the
 number of students and the attributes with their values for the form.
 
-Test course with attributes for every criterion:
+### Project preferences and friends & conflicts
+
+Two more criteria have no attribute and can be in the list once each:
+
+```json
+{ "type": "project_preferences" },
+{ "type": "social", "friend_behaviour": "enforce", "enemy_behaviour": "invert" }
+```
+
+- `social` → social_preference priority. `friend_behaviour` / `enemy_behaviour` (`enforce`,
+  `invert`, `ignore`, default `enforce`) are passed on as algorithm options; the algorithms apply
+  them to the relationships (needs the TT 5.1 fix of bug 6 in the algorithms repository).
+  With `ignore` for both, no priority is added.
+- `project_preferences` → project_preference priority (`include`). Every team works on a project
+  (`initial_teams` with `project_id`), the students get their ranked `project_preferences`. If the
+  projects offer more team places than there are teams, the most wanted projects get the teams;
+  fewer places than teams are rejected (400).
+- Without the data (no relationships, no projects, nobody chose a project) the criterion is
+  rejected with 400; `team-generation-options` returns `project_preferences` (or `null`) and
+  `relationships`, so the form can explain this.
+
+There is no project model of its own yet (Spike 5). Projects use the existing template models:
+a `TeamSetTemplate` is the set of projects, each `TeamTemplate` a project (`number_of_teams`), and
+an attribute of type `TeamTemplateSlug` with `team_set_template` holds the preferences (option value
+= slug of the `TeamTemplate`, label = project name, `max_selections` = number of choices, order of a
+student's responses = ranking). See `src/app/services/project_preferences.py`.
+
+Test course with attributes for every criterion, projects with preferences and friend/conflict pairs:
 
 ```bash
 python manage.py create_team_formation_test_course --instructor-email <e-mail>

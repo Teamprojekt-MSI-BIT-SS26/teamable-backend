@@ -1,23 +1,36 @@
 import math
+from collections import Counter
+from typing import Optional
 
+from django.db import models
 from django.db.models import Count, Q
 from rest_framework import serializers
 
 from app.models.attribute import Attribute, AttributeOption, AttributeValueType
 from app.models.course import Course
 from app.models.course_member import UserRole
+from app.models.relationship import Relationship, RelationshipType
+from app.services.project_preferences import get_project_preferences
 from app.services.team_generation import (
     ALGORITHM_TYPES,
+    ATTRIBUTE_CRITERION_TYPES,
+    BEHAVIOUR_ENFORCE,
     CRITERION_CLUSTER,
     CRITERION_DISTRIBUTE,
+    CRITERION_PROJECT_PREFERENCES,
+    CRITERION_SOCIAL,
     CRITERION_TOKENISM,
     CRITERION_TYPES,
     DEFAULT_ALGORITHM_TYPE,
     DEFAULT_MAX_TEAM_SIZE,
     DEFAULT_MIN_TEAM_SIZE,
     DEFAULT_TOKENISM_MIN_COUNT,
+    RELATIONSHIP_BEHAVIOURS,
+    SINGLE_CRITERION_TYPES,
     TeamFormationCriterion,
+    TeamGenerationError,
     TeamGenerationParameters,
+    check_project_preferences,
     get_students,
 )
 
@@ -28,7 +41,10 @@ class TeamFormationCriterionSerializer(serializers.Serializer):
     """
 
     type = serializers.ChoiceField(choices=CRITERION_TYPES)
-    attribute = serializers.PrimaryKeyRelatedField(queryset=Attribute.objects.all())
+    # for distribute, cluster and tokenism
+    attribute = serializers.PrimaryKeyRelatedField(
+        queryset=Attribute.objects.all(), required=False, allow_null=True
+    )
     # only for tokenism: the value (option) of the group to protect
     option = serializers.PrimaryKeyRelatedField(
         queryset=AttributeOption.objects.all(), required=False, allow_null=True
@@ -37,9 +53,25 @@ class TeamFormationCriterionSerializer(serializers.Serializer):
     min_count = serializers.IntegerField(
         min_value=2, default=DEFAULT_TOKENISM_MIN_COUNT
     )
+    # only for social: how friends and conflicts (enemies) are taken into account
+    friend_behaviour = serializers.ChoiceField(
+        choices=RELATIONSHIP_BEHAVIOURS, default=BEHAVIOUR_ENFORCE
+    )
+    enemy_behaviour = serializers.ChoiceField(
+        choices=RELATIONSHIP_BEHAVIOURS, default=BEHAVIOUR_ENFORCE
+    )
 
     def validate(self, attrs):
         option = attrs.get("option")
+        if attrs["type"] in ATTRIBUTE_CRITERION_TYPES:
+            if attrs.get("attribute") is None:
+                raise serializers.ValidationError(
+                    {"attribute": "This criterion needs an attribute."}
+                )
+        elif attrs.get("attribute") is not None:
+            raise serializers.ValidationError(
+                {"attribute": f'The criterion "{attrs["type"]}" has no attribute.'}
+            )
         if attrs["type"] == CRITERION_TOKENISM:
             if option is None:
                 raise serializers.ValidationError(
@@ -99,6 +131,13 @@ class GenerateTeamsSerializer(serializers.Serializer):
         seen = set()
         types_by_attribute = {}
         for criterion in value:
+            if criterion["type"] in SINGLE_CRITERION_TYPES:
+                if criterion["type"] in seen:
+                    raise serializers.ValidationError(
+                        f'The criterion "{criterion["type"]}" is selected twice.'
+                    )
+                seen.add(criterion["type"])
+                continue
             attribute = self._validate_course_attribute(criterion["attribute"])
             option = criterion.get("option")
             key = (criterion["type"], attribute.pk, option.pk if option else None)
@@ -156,6 +195,25 @@ class GenerateTeamsSerializer(serializers.Serializer):
                         "criteria": "The minimum group size of the tokenism protection cannot be larger than the team size."
                     }
                 )
+        course: Course = self.instance  # type: ignore
+        types = {criterion["type"] for criterion in attrs["criteria"]}
+        if CRITERION_SOCIAL in types and not course_has_relationships(course):
+            raise serializers.ValidationError(
+                {
+                    "criteria": "No student of this course has named friends or conflicts."
+                }
+            )
+        if CRITERION_PROJECT_PREFERENCES in types:
+            students = get_students(course)
+            total_teams = attrs.get("total_teams") or math.ceil(
+                len(students) / attrs["max_team_size"]
+            )
+            try:
+                check_project_preferences(
+                    get_project_preferences(course, students), total_teams
+                )
+            except TeamGenerationError as error:
+                raise serializers.ValidationError({"criteria": str(error)})
 
     def _validate_team_sizes_fit_students(self, attrs):
         """
@@ -185,9 +243,11 @@ class GenerateTeamsSerializer(serializers.Serializer):
             criteria = [
                 TeamFormationCriterion(
                     type=criterion["type"],
-                    attribute=criterion["attribute"],
+                    attribute=criterion.get("attribute"),
                     option=criterion.get("option"),
                     min_count=criterion["min_count"],
+                    friend_behaviour=criterion["friend_behaviour"],
+                    enemy_behaviour=criterion["enemy_behaviour"],
                 )
                 for criterion in data["criteria"]  # type: ignore
             ]
@@ -202,10 +262,60 @@ class GenerateTeamsSerializer(serializers.Serializer):
         )
 
 
+def course_has_relationships(course: Course) -> bool:
+    return _student_relationships(course).exists()
+
+
+def _student_relationships(course: Course):
+    return Relationship.objects.filter(
+        from_member__course=course,
+        from_member__role=UserRole.STUDENT,
+        to_member__course=course,
+        to_member__role=UserRole.STUDENT,
+    ).exclude(from_member=models.F("to_member"))
+
+
+def get_relationship_summary(course: Course) -> dict:
+    """How many friendships and conflicts the students of the course named."""
+    relationships = _student_relationships(course)
+    return {
+        "num_friends": relationships.filter(type=RelationshipType.FRIEND).count(),
+        "num_conflicts": relationships.filter(type=RelationshipType.ENEMY).count(),
+        "num_students": relationships.values("from_member").distinct().count(),
+    }
+
+
+def get_project_preference_summary(course: Course, students) -> Optional[dict]:
+    """The projects and how many students chose them, or None without projects."""
+    project_preferences = get_project_preferences(course, students)
+    if project_preferences is None:
+        return None
+    first_choices = Counter(
+        choices[0] for choices in project_preferences.preferences.values() if choices
+    )
+    return {
+        "max_choices": project_preferences.max_choices,
+        "num_students": sum(
+            1 for choices in project_preferences.preferences.values() if choices
+        ),
+        "num_team_slots": project_preferences.num_team_slots,
+        "projects": [
+            {
+                "id": project.id,
+                "name": project.name,
+                "number_of_teams": project.number_of_teams,
+                "num_first_choices": first_choices[project.id],
+            }
+            for project in project_preferences.projects
+        ],
+    }
+
+
 def get_team_generation_options(course: Course) -> dict:
     """
-    What the team formation settings form needs: the number of students and the
-    attributes (with their values) the teacher can use as criteria.
+    What the team formation settings form needs: the number of students, the
+    attributes (with their values) the teacher can use as criteria, and the project
+    preferences and relationships, if the course has them.
     """
     student_responses = Q(
         attribute_responses__course_member__role=UserRole.STUDENT,
@@ -217,8 +327,11 @@ def get_team_generation_options(course: Course) -> dict:
         .distinct()
         .order_by("id")
     )
+    students = get_students(course)
     return {
-        "num_students": len(get_students(course)),
+        "num_students": len(students),
+        "project_preferences": get_project_preference_summary(course, students),
+        "relationships": get_relationship_summary(course),
         "attributes": [
             {
                 "id": attribute.pk,
