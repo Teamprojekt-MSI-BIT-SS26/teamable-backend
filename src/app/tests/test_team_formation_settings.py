@@ -14,6 +14,7 @@ from app.management.commands.create_team_formation_test_course import (
     create_team_formation_test_course,
 )
 from app.models.attribute import AttributeOption
+from app.models.relationship import Relationship
 from app.services.team_generation import (
     TeamFormationCriterion,
     TeamGenerationParameters,
@@ -287,7 +288,10 @@ class TestTeamFormationTestCourse(TestCase):
         course = create_team_formation_test_course(num_students=24)
         students = get_students(course)
         self.assertEqual(len(students), 24)
-        attributes = list(course.attributes.order_by("id"))
+        # the project preferences are tested in test_project_and_social_criteria.py
+        attributes = list(
+            course.attributes.exclude(name="Project preferences").order_by("id")
+        )
         self.assertEqual(
             [a.name for a in attributes],
             [
@@ -316,12 +320,21 @@ class TestTeamFormationTestCourse(TestCase):
             return [
                 (m.first_name, r.attribute_option.label)
                 for m in get_students(course)
+                # by id: for the project preferences, the order is the ranking
                 for r in m.attribute_responses.order_by(
-                    "attribute_option__attribute_id"
+                    "attribute_option__attribute_id", "id"
                 )
             ]
 
+        def relationships(course):
+            return sorted(
+                (r.from_member.first_name, r.to_member.first_name, r.type)
+                for r in Relationship.objects.filter(from_member__course=course)
+            )
+
         self.assertEqual(values(first), values(second))
+        self.assertEqual(relationships(first), relationships(second))
+        # 4 attributes with 3 values each, and 5 projects
         self.assertEqual(
-            AttributeOption.objects.filter(attribute__course=first).count(), 12
+            AttributeOption.objects.filter(attribute__course=first).count(), 17
         )
