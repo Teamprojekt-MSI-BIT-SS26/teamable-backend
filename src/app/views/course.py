@@ -7,6 +7,12 @@ from app.canvas.export_team import export_team_to_canvas
 from app.canvas.import_attribute import import_gradebook_attribute_from_canvas
 from app.canvas.import_students import import_students_from_canvas
 from app.canvas.opt_in_quiz import create_opt_in_quiz_canvas
+from app.moodle.export_team import (
+    MoodleExportError,
+    delete_moodle_token,
+    export_team_to_moodle,
+    save_moodle_token,
+)
 from app.moodle.import_students import import_students_from_moodle
 from app.models.organization import LMSTypeOptions
 from app.filters.course_member import FilterStudents
@@ -41,6 +47,14 @@ class ExportTeamSerializer(serializers.ModelSerializer):
         if not value.course == self.instance:
             raise serializers.ValidationError("Team set must belong to the course")
         return value
+
+
+class MoodleTokenSerializer(serializers.Serializer):
+    token = serializers.CharField(max_length=100)
+
+
+def moodle_error_response(error: MoodleExportError) -> Response:
+    return Response({"error": str(error), "code": error.code}, status=error.status_code)
 
 
 class CourseTeamSetsSerializer(serializers.ModelSerializer):
@@ -113,7 +127,43 @@ class CourseViewSet(
         # Pylance doesn't know that validated_data is valid after is_valid() check
         team_set = serializer.validated_data["team_set"]  # type: ignore
 
-        export_team_to_canvas(request, team_set=team_set)
+        if team_set.course.organization.lms_type == LMSTypeOptions.MOODLE:
+            try:
+                export_team_to_moodle(team_set, request.user)
+            except MoodleExportError as e:
+                return moodle_error_response(e)
+        else:
+            export_team_to_canvas(request, team_set=team_set)
+        return Response(status=status.HTTP_200_OK)
+
+    @action(
+        detail=True,
+        methods=["post", "delete"],
+        serializer_class=MoodleTokenSerializer,
+        permission_classes=[IsCourseInstructor],
+        url_path="moodle-token",
+    )
+    def moodle_token(self, request, pk=None):
+        """Store (POST) or remove (DELETE) the lecturer's Moodle web service token."""
+        course = self.get_object()
+        if course.organization.lms_type != LMSTypeOptions.MOODLE:
+            return Response(
+                {"error": "Course is not a Moodle course"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if request.method == "DELETE":
+            delete_moodle_token(course, request.user)
+            return Response(status=status.HTTP_200_OK)
+
+        serializer = MoodleTokenSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            save_moodle_token(
+                course, request.user, serializer.validated_data["token"]  # type: ignore
+            )
+        except MoodleExportError as e:
+            return moodle_error_response(e)
         return Response(status=status.HTTP_200_OK)
 
     @action(

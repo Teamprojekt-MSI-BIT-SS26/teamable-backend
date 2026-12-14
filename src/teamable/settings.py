@@ -11,6 +11,8 @@ https://docs.djangoproject.com/en/5.0/ref/settings/
 """
 
 from pathlib import Path
+import base64
+import hashlib
 import os
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
@@ -197,6 +199,14 @@ TEAM_GENERATION_API_URL = (
 TEAM_GENERATION_API_KEY = os.environ.get("TEAM_GENERATION_API_KEY") or None
 # seconds; the priority algorithm runs for up to 30 seconds
 TEAM_GENERATION_API_TIMEOUT = int(os.environ.get("TEAM_GENERATION_API_TIMEOUT") or 90)
+
+# Fernet key to encrypt the lecturers' Moodle web service tokens
+MOODLE_TOKEN_KEY = os.environ.get("MOODLE_TOKEN_KEY") or None
+if not MOODLE_TOKEN_KEY and DEBUG:
+    # only for local development: derived from SECRET_KEY
+    MOODLE_TOKEN_KEY = base64.urlsafe_b64encode(
+        hashlib.sha256(SECRET_KEY.encode()).digest()
+    ).decode()
 
 LOGGING = {
     "version": 1,
