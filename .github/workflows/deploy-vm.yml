@@ -1,0 +1,29 @@
+# Starts the deployment of the latest version to the HTWG VM after a merge to master.
+# The deployment itself runs in teamable-dev-stack (workflow "Deploy to VM").
+# Docs: https://teamprojekt-msi-bit-ss26.github.io/documentation/umsetzung/Deployment/vm-deployment/
+#
+# Needs the secret VM_DEPLOY_TOKEN: a fine-grained token that may only run workflows
+# in teamable-dev-stack (Actions: read and write), nothing else.
+name: Deploy to VM
+
+on:
+  push:
+    branches: [master]
+
+permissions: {}
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start "Deploy to VM" in teamable-dev-stack
+        env:
+          GH_TOKEN: ${{ secrets.VM_DEPLOY_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Secret VM_DEPLOY_TOKEN is missing, the VM was not updated."
+            exit 1
+          fi
+          gh workflow run deploy.yml --repo Teamprojekt-MSI-BIT-SS26/teamable-dev-stack \
+            --ref main -f source="${GITHUB_REPOSITORY#*/}@${GITHUB_SHA::7}"
+          echo "Deployment started: https://github.com/Teamprojekt-MSI-BIT-SS26/teamable-dev-stack/actions/workflows/deploy.yml"
