@@ -220,8 +220,11 @@ class CourseViewSet(
         try:
             team_set = generate_teams(course, serializer.to_parameters())
         except TeamGenerationError as e:
-            return Response({"error": str(e)}, status=e.status_code)
-        return Response({"team_set_id": team_set.pk}, status=status.HTTP_200_OK)
+            return Response({"error": str(e), "code": e.code}, status=e.status_code)
+        return Response(
+            {"team_set_id": team_set.pk, "num_teams": team_set.teams.count()},
+            status=status.HTTP_200_OK,
+        )
 
     @action(
         detail=True,
