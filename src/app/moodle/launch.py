@@ -1,4 +1,5 @@
 import os
+from typing import Any, Mapping
 
 from django.contrib.auth import login as auth_login
 from django.shortcuts import redirect
@@ -14,12 +15,12 @@ CLAIM_CONTEXT = "https://purl.imsglobal.org/spec/lti/claim/context"
 CLAIM_NRPS = "https://purl.imsglobal.org/spec/lti-nrps/claim/namesroleservice"
 
 
-def is_moodle_launch(launch_data: dict) -> bool:
+def is_moodle_launch(launch_data: Mapping[str, Any]) -> bool:
     platform = launch_data.get(CLAIM_PLATFORM, {})
     return platform.get("product_family_code", "").lower() == "moodle"
 
 
-def handle_moodle_launch(request, launch_data: dict, role: UserRole):
+def handle_moodle_launch(request, launch_data: Mapping[str, Any], role: UserRole):
     """Create/sync user, course and course member for a Moodle LTI 1.3 launch
     and redirect to the frontend.
 

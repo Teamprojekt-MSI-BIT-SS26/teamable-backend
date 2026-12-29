@@ -8,7 +8,7 @@ The algorithms API is mocked, see test_team_generation.py.
 from unittest.mock import patch
 
 from django.test import TestCase, override_settings
-from rest_framework.test import APIClient
+from rest_framework.test import APITestCase
 
 from app.management.commands.create_team_formation_test_course import (
     create_team_formation_test_course,
@@ -114,10 +114,9 @@ class TestCriteriaPayload(TestCase):
 
 
 @override_settings(TEAM_GENERATION_API_URL=API_URL, TEAM_GENERATION_API_KEY=API_KEY)
-class TestGenerateTeamsWithCriteria(TestCase):
+class TestGenerateTeamsWithCriteria(APITestCase):
     def setUp(self):
         self.data = create_test_data()
-        self.client = APIClient()
         self.client.force_authenticate(user=self.data.instructor)
         self.url = f"/api/v1/courses/{self.data.course.pk}/generate_teams/"
         self.bit = self.data.study_program.options.order_by("id")[1]
@@ -255,10 +254,9 @@ class TestGenerateTeamsWithCriteria(TestCase):
         )
 
 
-class TestTeamGenerationOptionsEndpoint(TestCase):
+class TestTeamGenerationOptionsEndpoint(APITestCase):
     def setUp(self):
         self.data = create_test_data()
-        self.client = APIClient()
         self.client.force_authenticate(user=self.data.instructor)
 
     def test_returns_students_and_attributes_with_options(self):
