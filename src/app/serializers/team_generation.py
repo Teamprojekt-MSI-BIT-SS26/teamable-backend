@@ -220,7 +220,8 @@ class GenerateTeamsSerializer(serializers.Serializer):
         The students must fit into the teams: total_teams * min <= students <= total_teams * max.
         A course without students is handled by the team generation itself.
         """
-        num_students = len(get_students(self.instance))
+        course: Course = self.instance  # type: ignore
+        num_students = len(get_students(course))
         if num_students == 0:
             return
         min_size, max_size = attrs["min_team_size"], attrs["max_team_size"]
