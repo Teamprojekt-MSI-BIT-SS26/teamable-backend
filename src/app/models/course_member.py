@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+
 from django.db import models
 from django.conf import settings
 import jwt
@@ -6,6 +8,11 @@ from app.models.base_models import BaseModel
 from app.models.course import Course
 from app.models.organization import LMSTypeOptions
 from app.models.section import Section
+
+if TYPE_CHECKING:
+    from django_stubs_ext.db.models.manager import RelatedManager
+
+    from app.models.attribute import AttributeResponse
 
 
 class UserRole(models.TextChoices):
@@ -38,6 +45,9 @@ class CourseMember(BaseModel):
     last_name = models.CharField(max_length=50, null=True, blank=True)
     lms_id = models.CharField(max_length=50, null=True, blank=True)
     sis_user_id = models.CharField(max_length=50, null=True, blank=True)
+
+    if TYPE_CHECKING:
+        attribute_responses: RelatedManager["AttributeResponse"]
 
     class Meta(BaseModel.Meta):
         constraints = [

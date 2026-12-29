@@ -52,11 +52,14 @@ def import_students_from_moodle(course: Course):
             continue
         if member.get("status", "Active") != "Active":
             continue
+        lms_id = member.get("user_id")
+        if not lms_id:
+            continue
         CourseMember.upsert_course_member(
             user_id=None,
             first_name=member.get("given_name") or "",
             last_name=member.get("family_name") or "",
-            lms_id=member["user_id"],
+            lms_id=lms_id,
             sis_user_id=None,
             course_id=course.pk,
             role=UserRole.STUDENT,
